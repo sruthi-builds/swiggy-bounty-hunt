@@ -4,6 +4,7 @@ Peer-to-peer campus food pickup and handover platform built with **React + TypeS
 
 - **Live Prototype:** https://swiggy-bounty-snuc.web.app
 - **Demo Video (8 min):** [demo/swiggy-bounty-hunt.mp4](demo/swiggy-bounty-hunt.mp4)
+- **Presentation Deck:** [docs/Bounty-Hunt-Swiggy-Food-for-Thought-2.0.pdf](docs/Bounty-Hunt-Swiggy-Food-for-Thought-2.0.pdf)
 
 ## Quick Start (Local Demo Mode)
 
