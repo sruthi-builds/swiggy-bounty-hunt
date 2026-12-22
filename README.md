@@ -2,6 +2,9 @@
 
 Peer-to-peer campus food pickup and handover platform built with **React + TypeScript + Vite + Tailwind CSS + Firebase (Auth, Firestore, Cloud Functions v2)** and a modular read-only **Swiggy MCP** adapter.
 
+- **Live Prototype:** https://swiggy-bounty-snuc.web.app
+- **Demo Video (8 min):** [demo/swiggy-bounty-hunt.mp4](demo/swiggy-bounty-hunt.mp4)
+
 ## Quick Start (Local Demo Mode)
 
 ```bash
