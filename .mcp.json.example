@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "swiggy-food": {
+      "url": "https://mcp.swiggy.com/food",
+      "transport": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer ${SWIGGY_MCP_ACCESS_TOKEN}"
+      }
+    },
+    "swiggy-instamart": {
+      "url": "https://mcp.swiggy.com/im",
+      "transport": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer ${SWIGGY_MCP_ACCESS_TOKEN}"
+      }
+    }
+  }
+}

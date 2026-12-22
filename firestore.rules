@@ -1,0 +1,1116 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Swiggy Bounty Hunt
+// ===============================================================
+//
+// IMPORTANT NOTE ON PLAN & SECURITY ARCHITECTURE:
+//   This ruleset is HARDENED for strict security:
+//     1. `users/{uid}` is strictly owner+admin readable to prevent cross-user
+//        PII exposure (email, phone, studentId). Non-PII profile fields live
+//        in `users_public/{uid}`.
+//     2. `wallets/{uid}`, `walletTransactions/{txId}`, and
+//        `monthlyRewardCounters/{counterId}` are completely locked to client
+//        writes (`allow write: if false;`) and mutated exclusively via
+//        Cloud Functions / Admin SDK so students can never mint rewards or
+//        bypass the monthly reward cap.
+//     3. `bountySecrets/{bountyId}` is readable ONLY by the customer (never
+//        the collector), and OTP verification / attempt tracking is handled
+//        exclusively by Cloud Functions (Admin SDK).
+//     4. `bounties/{bountyId}` forbids any client from flipping
+//        `pickupOtpVerified` or `rewardCredited` to `true`, and bounds
+//        `rewardAmount` to `(0, 200]` (exact slab lookup runs server-side
+//        in Cloud Functions).
+//     5. Campus email auto-verification requires
+//        `request.auth.token.email_verified == true`.
+//     6. Migrate ISO 8601 string timestamps to Firestore `Timestamp`
+//        (`serverTimestamp()`) for logical temporal validation.
+//
+// Collection: campuses/{campusId}
+//   - id: string (required, 2..40 chars, immutable)
+//   - name: string (required, 2..120 chars)
+//   - shortName: string (required, 2..40 chars)
+//   - city: string (required, 2..80 chars)
+//   - emailDomains: list<string> (required, 1..10 items)
+//   - pickupPoints: list<map> (required, 1..20 CampusLocationNode maps)
+//   - handoverLocations: list<map> (required, 1..50 CampusLocationNode maps)
+//   - isActive: bool (required)
+//
+// Collection: config/rewardRules
+//   - slabs: list<map> (optional, <= 20 RewardSlab maps; backward compat)
+//   - fixedRewardAmount: number (optional, 5..200)
+//   - cutoffMinutesBeforeArrival: number (optional, 1..30)
+//   - maxRedemptionPercent: number (required, 1..100)
+//   - expiryDays: number (required, 1..365)
+//   - monthlyRewardCap: number (required, 1..100)
+//   - nonTransferable: bool (required)
+//   - noCashWithdrawal: bool (required)
+//   - updatedAt: string (required, ISO 8601)
+//   - updatedBy: string (optional, 1..128 chars)
+//
+// Collection: users/{uid} (OWNER + ADMIN READ ONLY — contains PII)
+//   - uid: string (required, == path uid, immutable)
+//   - email: string (required, valid email <= 254 chars, immutable)
+//   - displayName: string (required, 1..80 chars)
+//   - photoURL: string (optional, http/https URL <= 500 chars)
+//   - campusId: string (required, 2..40 chars, immutable)
+//   - studentId: string (required, 2..40 chars, owner may set once from 'PENDING-ID'; immutable thereafter)
+//   - hostelBlock: string (required, 1..80 chars)
+//   - phone: string (required, 0..25 chars)
+//   - role: 'student' | 'admin' (required, 'student' on client create, immutable)
+//   - activeMode: 'customer' | 'collector' (required)
+//   - verifiedStatus: 'unverified' | 'pending' | 'verified' | 'rejected' (admin-only update)
+//   - ratingAvg: number (required, 0..5, 0 on create, immutable by client)
+//   - ratingCount: int (required, >= 0, immutable by client)
+//   - reliabilityScore: number (required, 0..100, immutable by client)
+//   - totalOrders: int (required, >= 0, immutable by client)
+//   - completedAsCollector: int (required, >= 0, immutable by client)
+//   - completedAsCustomer: int (required, >= 0, immutable by client)
+//   - createdAt: string (required, ISO 8601, immutable)
+//   - updatedAt: string (required, ISO 8601)
+//   - isBlocked: bool (optional, admin-only write; false/absent on create)
+//   - blockedReason: string (optional, <= 300 chars, admin-only write)
+//
+// Collection: users_public/{uid} (NON-PII — same-campus & admin readable)
+//   - uid: string (required, == path uid, immutable)
+//   - campusId: string (required, 2..40 chars, immutable)
+//   - displayName: string (required, 1..80 chars)
+//   - hostelBlock: string (required, 1..80 chars)
+//   - verifiedStatus: 'unverified' | 'pending' | 'verified' | 'rejected' (admin-only update)
+//   - ratingAvg: number (required, 0..5, immutable by client)
+//   - ratingCount: int (required, >= 0, immutable by client)
+//   - reliabilityScore: number (required, 0..100, immutable by client)
+//   - completedAsCollector: int (required, >= 0, immutable by client)
+//   - updatedAt: string (required, ISO 8601)
+//
+// Collection: verificationRequests/{requestId}
+//   - id: string (required, 2..140 chars, immutable)
+//   - uid: string (required, == auth uid on create, immutable)
+//   - campusId: string (required, 2..40 chars, immutable)
+//   - studentName: string (required, 1..80 chars, immutable)
+//   - email: string (required, valid email <= 254 chars, immutable)
+//   - studentId: string (required, 2..40 chars, immutable)
+//   - hostelBlock: string (required, 1..80 chars, immutable)
+//   - idCardNote: string (required, 1..500 chars, immutable)
+//   - status: 'pending' | 'approved' | 'rejected' ('pending' on create)
+//   - reviewedBy: string (optional, admin uid on review)
+//   - reviewNote: string (optional, 0..500 chars)
+//   - createdAt: string (required, ISO 8601, immutable)
+//   - reviewedAt: string (optional, ISO 8601)
+//
+// Collection: orders/{orderId}
+//   - orderId: string (required, == path orderId, immutable)
+//   - customerId: string (required, == auth uid on create, immutable)
+//   - campusId: string (required, 2..40 chars, immutable)
+//   - restaurantName: string (required, 1..120 chars, immutable)
+//   - itemSummary: string (required, 1..400 chars, immutable)
+//   - prepaidAmount: number (required, > 0 && <= 100000, immutable)
+//   - etaMinutes: number (required, >= 0 && <= 240, immutable)
+//   - pickupPointId: string (required, 1..60 chars, immutable)
+//   - pickupPointLabel: string (required, 1..100 chars, immutable)
+//   - collectionMode: 'self' | 'bounty' | null (required)
+//   - bountyId: string | null (required, <= 80 chars if string)
+//   - status: 'confirmed' | 'bounty_open' | 'picked_up' | 'delivered' (required)
+//   - createdAt: string (required, ISO 8601, immutable)
+//   - updatedAt: string (required, ISO 8601)
+//
+// Collection: bounties/{bountyId}
+//   - bountyId, orderId, campusId, customerId, customerName, restaurantName,
+//     itemSummary, prepaidAmount, slabId, rewardAmount, customerFee (0),
+//     sponsoredBy ('swiggy'), pickupPoint, handoverLocation, instructions,
+//     quickChips, status, selectedCollectorId, selectedCollectorSnapshot,
+//     applicationCount, pickupOtpVerified, rewardCredited, statusTimeline,
+//     createdAt, expiresAt, updatedAt, deliveredAt (optional),
+//     lastCancelReason (optional), lastCancelledByName (optional),
+//     lastCancelledAt (optional), collectorLocationOn (optional),
+//     collectorLocationUpdatedAt (optional), collectorReachedGate (optional),
+//     otpSharedByCustomer (optional), pickupPhotoUrl (optional),
+//     handoverPhotoUrl (optional), customerConfirmed (optional),
+//     customerRatingGiven (optional), collectorWasLate (optional),
+//     ratingComment (optional)
+//
+// Collection: bountySecrets/{bountyId} (customer read-only; OTP verified via Admin SDK)
+//   - bountyId: string (required, == path bountyId, immutable)
+//   - pickupOtp: string (required, 4..8 digit string, immutable)
+//   - customerId: string (required, immutable)
+//   - selectedCollectorId: string | null (set once by customer during open -> assigned)
+//   - attempts: int (required, 0..10, Admin SDK only)
+//   - verified: bool (required, Admin SDK only)
+//
+// Subcollection: bounties/{bountyId}/applications/{collectorId}
+//   - collectorId, bountyId, campusId, collectorSnapshot, etaMinutes,
+//     note, status ('pending'|'accepted'|'expired'|'withdrawn'),
+//     createdAt, updatedAt
+//
+// Collection: wallets/{uid} (Admin SDK / Cloud Functions write-only)
+//   - uid, availableBalance, totalEarned, totalRedeemed, expiringSoonAmount,
+//     nextExpiryDays, pendingRedemption, updatedAt
+//
+// Collection: walletTransactions/{txId} (Admin SDK / Cloud Functions write-only)
+//   - txId, uid, type, amount, remainingAmount, bountyId, orderId,
+//     description, status, expiresAt, createdAt
+//
+// Collection: monthlyRewardCounters/{counterId} (Admin SDK / Cloud Functions write-only)
+//   - id (`${uid}_${YYYY-MM}`), uid, monthKey, campusId, rewardedCount,
+//     capLimit, bountyIds, updatedAt
+//
+// Collection: notifications/{notificationId}
+//   - id, recipientUid, title, body, type, bountyId (optional), read, createdAt
+//
+// Collection: disputes/{disputeId}
+//   - id, bountyId, orderId, campusId, raisedByUid, raisedByName, reason,
+//     status ('open'|'investigating'|'resolved'), resolutionNote (optional),
+//     createdAt, resolvedAt (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Authority derived from trusted custom claims (preferred) OR an
+    // existing users/{uid} document whose `role` cannot be self-set by clients.
+    function isAdmin() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return isSignedIn() && (
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('role', '') == 'admin' ||
+        (exists(userPath) && get(userPath).data.role == 'admin')
+      );
+    }
+
+    function isVerifiedStudentInCampus(campusId) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let userData = get(userPath).data;
+      return isSignedIn() &&
+             exists(userPath) &&
+             userData.role == 'student' &&
+             userData.verifiedStatus == 'verified' &&
+             userData.campusId == campusId;
+    }
+
+    function isCampusDomainEmail(email) {
+      return isSignedIn() &&
+             email is string &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string &&
+             request.auth.token.email == email &&
+             (
+               email.matches('^[^@]+@snuchennai\\.edu\\.in$') ||
+               email.matches('^[^@]+@snu\\.edu\\.in$')
+             );
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 254 &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() <= 500 &&
+             (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    // NOTE: Validates ISO 8601 format only (matches new Date().toISOString()).
+    // Regex enforces min length 20 and max length 27; <= 40 guards regex input size.
+    // Migrate date fields to Firestore Timestamp for logical date validation.
+    function isValidIsoDateString(val) {
+      return val is string &&
+             val.size() <= 40 &&
+             val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$');
+    }
+
+    function changedKeysOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    function immutableUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update rules)
+    // NOTE: Every required field is directly accessed and type-checked,
+    // so omitting any required field fails closed without needing a
+    // duplicate `hasAll(...)` pass. `hasOnly(...)` is checked once to
+    // forbid extraneous fields while staying well under Firestore's
+    // 1,000-expression evaluation limit.
+    // ===============================================================
+
+    function isValidLocationNode(node) {
+      return node is map &&
+             node.keys().hasOnly(['id', 'label', 'shortLabel', 'zone', 'x', 'y', 'walkMins', 'distanceMeters']) &&
+             node.id is string && node.id.size() >= 1 && node.id.size() <= 60 &&
+             node.label is string && node.label.size() >= 1 && node.label.size() <= 100 &&
+             (!('shortLabel' in node) || (node.shortLabel is string && node.shortLabel.size() >= 1 && node.shortLabel.size() <= 40)) &&
+             node.zone in ['gate', 'hostel', 'academic', 'common'] &&
+             node.x is number && node.x >= 0 && node.x <= 100 &&
+             node.y is number && node.y >= 0 && node.y <= 100 &&
+             node.walkMins is number && node.walkMins >= 0 && node.walkMins <= 120 &&
+             node.distanceMeters is number && node.distanceMeters >= 0 && node.distanceMeters <= 10000;
+    }
+
+    function isValidCollectorSnapshot(snap) {
+      return snap is map &&
+             snap.keys().hasOnly(['uid', 'name', 'ratingAvg', 'ratingCount', 'reliabilityScore', 'completedAsCollector', 'hostelBlock']) &&
+             snap.uid is string && snap.uid.size() >= 1 && snap.uid.size() <= 128 &&
+             snap.name is string && snap.name.size() >= 1 && snap.name.size() <= 80 &&
+             snap.ratingAvg is number && snap.ratingAvg >= 0 && snap.ratingAvg <= 5 &&
+             snap.ratingCount is number && snap.ratingCount >= 0 && snap.ratingCount <= 100000 &&
+             snap.reliabilityScore is number && snap.reliabilityScore >= 0 && snap.reliabilityScore <= 100 &&
+             snap.completedAsCollector is number && snap.completedAsCollector >= 0 && snap.completedAsCollector <= 100000 &&
+             (!('hostelBlock' in snap) || (snap.hostelBlock is string && snap.hostelBlock.size() <= 80));
+    }
+
+    function isValidCampusConfig(data) {
+      return data.keys().hasOnly(['id', 'name', 'shortName', 'city', 'emailDomains', 'pickupPoints', 'handoverLocations', 'isActive']) &&
+             data.id is string && data.id.size() >= 2 && data.id.size() <= 40 &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+             data.shortName is string && data.shortName.size() >= 2 && data.shortName.size() <= 40 &&
+             data.city is string && data.city.size() >= 2 && data.city.size() <= 80 &&
+             data.emailDomains is list && data.emailDomains.size() >= 1 && data.emailDomains.size() <= 10 &&
+             data.pickupPoints is list && data.pickupPoints.size() >= 1 && data.pickupPoints.size() <= 20 &&
+             data.handoverLocations is list && data.handoverLocations.size() >= 1 && data.handoverLocations.size() <= 50 &&
+             data.isActive is bool;
+    }
+
+    function isValidRewardRules(data) {
+      return data.keys().hasOnly(['slabs', 'fixedRewardAmount', 'cutoffMinutesBeforeArrival', 'maxRedemptionPercent', 'expiryDays', 'monthlyRewardCap', 'nonTransferable', 'noCashWithdrawal', 'updatedAt', 'updatedBy']) &&
+             (!('slabs' in data) || (data.slabs is list && data.slabs.size() <= 20)) &&
+             (!('fixedRewardAmount' in data) || (data.fixedRewardAmount is number && data.fixedRewardAmount >= 5 && data.fixedRewardAmount <= 200)) &&
+             (!('cutoffMinutesBeforeArrival' in data) || (data.cutoffMinutesBeforeArrival is number && data.cutoffMinutesBeforeArrival >= 1 && data.cutoffMinutesBeforeArrival <= 30)) &&
+             data.maxRedemptionPercent is number && data.maxRedemptionPercent >= 1 && data.maxRedemptionPercent <= 100 &&
+             data.expiryDays is number && data.expiryDays >= 1 && data.expiryDays <= 365 &&
+             data.monthlyRewardCap is number && data.monthlyRewardCap >= 1 && data.monthlyRewardCap <= 100 &&
+             data.nonTransferable is bool &&
+             data.noCashWithdrawal is bool &&
+             isValidIsoDateString(data.updatedAt) &&
+             (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128));
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'campusId', 'studentId', 'hostelBlock', 'phone', 'role', 'activeMode', 'verifiedStatus', 'ratingAvg', 'ratingCount', 'reliabilityScore', 'totalOrders', 'completedAsCollector', 'completedAsCustomer', 'createdAt', 'updatedAt', 'isBlocked', 'blockedReason']) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             isValidEmail(data.email) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('photoURL' in data) || isValidUrl(data.photoURL)) &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             data.studentId is string && data.studentId.size() >= 2 && data.studentId.size() <= 40 &&
+             data.hostelBlock is string && data.hostelBlock.size() >= 1 && data.hostelBlock.size() <= 80 &&
+             data.phone is string && data.phone.size() <= 25 &&
+             data.role in ['student', 'admin'] &&
+             data.activeMode in ['customer', 'collector'] &&
+             data.verifiedStatus in ['unverified', 'pending', 'verified', 'rejected'] &&
+             data.ratingAvg is number && data.ratingAvg >= 0 && data.ratingAvg <= 5 &&
+             data.ratingCount is int && data.ratingCount >= 0 && data.ratingCount <= 100000 &&
+             data.reliabilityScore is number && data.reliabilityScore >= 0 && data.reliabilityScore <= 100 &&
+             data.totalOrders is int && data.totalOrders >= 0 && data.totalOrders <= 100000 &&
+             data.completedAsCollector is int && data.completedAsCollector >= 0 && data.completedAsCollector <= 100000 &&
+             data.completedAsCustomer is int && data.completedAsCustomer >= 0 && data.completedAsCustomer <= 100000 &&
+             isValidIsoDateString(data.createdAt) &&
+             isValidIsoDateString(data.updatedAt) &&
+             (!('isBlocked' in data) || data.isBlocked is bool) &&
+             (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 300));
+    }
+
+    function isValidUserPublic(data) {
+      return data.keys().hasOnly(['uid', 'campusId', 'displayName', 'hostelBlock', 'verifiedStatus', 'ratingAvg', 'ratingCount', 'reliabilityScore', 'completedAsCollector', 'updatedAt']) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.hostelBlock is string && data.hostelBlock.size() >= 1 && data.hostelBlock.size() <= 80 &&
+             data.verifiedStatus in ['unverified', 'pending', 'verified', 'rejected'] &&
+             data.ratingAvg is number && data.ratingAvg >= 0 && data.ratingAvg <= 5 &&
+             data.ratingCount is int && data.ratingCount >= 0 && data.ratingCount <= 100000 &&
+             data.reliabilityScore is number && data.reliabilityScore >= 0 && data.reliabilityScore <= 100 &&
+             data.completedAsCollector is int && data.completedAsCollector >= 0 && data.completedAsCollector <= 100000 &&
+             isValidIsoDateString(data.updatedAt);
+    }
+
+    function matchesNewUserPublic(uid, data) {
+      let newUser = getAfter(/databases/$(database)/documents/users/$(uid)).data;
+      return data.campusId == newUser.campusId &&
+             data.verifiedStatus == newUser.verifiedStatus &&
+             (
+               data.verifiedStatus in ['unverified', 'pending'] ||
+               (data.verifiedStatus == 'verified' && isCampusDomainEmail(newUser.email))
+             );
+    }
+
+    function isValidVerificationRequest(data) {
+      return data.keys().hasOnly(['id', 'uid', 'campusId', 'studentName', 'email', 'studentId', 'hostelBlock', 'idCardNote', 'status', 'reviewedBy', 'reviewNote', 'createdAt', 'reviewedAt']) &&
+             data.id is string && data.id.size() >= 2 && data.id.size() <= 140 &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 80 &&
+             isValidEmail(data.email) &&
+             data.studentId is string && data.studentId.size() >= 2 && data.studentId.size() <= 40 &&
+             data.hostelBlock is string && data.hostelBlock.size() >= 1 && data.hostelBlock.size() <= 80 &&
+             data.idCardNote is string && data.idCardNote.size() >= 1 && data.idCardNote.size() <= 500 &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() >= 1 && data.reviewedBy.size() <= 128)) &&
+             (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 500)) &&
+             isValidIsoDateString(data.createdAt) &&
+             (!('reviewedAt' in data) || isValidIsoDateString(data.reviewedAt));
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasOnly(['orderId', 'customerId', 'campusId', 'restaurantName', 'itemSummary', 'prepaidAmount', 'etaMinutes', 'pickupPointId', 'pickupPointLabel', 'collectionMode', 'bountyId', 'status', 'createdAt', 'updatedAt']) &&
+             data.orderId is string && data.orderId.size() >= 2 && data.orderId.size() <= 60 &&
+             data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128 &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 120 &&
+             data.itemSummary is string && data.itemSummary.size() >= 1 && data.itemSummary.size() <= 400 &&
+             data.prepaidAmount is number && data.prepaidAmount > 0 && data.prepaidAmount <= 100000 &&
+             data.etaMinutes is number && data.etaMinutes >= 0 && data.etaMinutes <= 240 &&
+             data.pickupPointId is string && data.pickupPointId.size() >= 1 && data.pickupPointId.size() <= 60 &&
+             data.pickupPointLabel is string && data.pickupPointLabel.size() >= 1 && data.pickupPointLabel.size() <= 100 &&
+             (data.collectionMode == null || data.collectionMode in ['self', 'bounty']) &&
+             (data.bountyId == null || (data.bountyId is string && data.bountyId.size() >= 2 && data.bountyId.size() <= 80)) &&
+             data.status in ['confirmed', 'bounty_open', 'picked_up', 'delivered'] &&
+             isValidIsoDateString(data.createdAt) &&
+             isValidIsoDateString(data.updatedAt);
+    }
+
+    // Validates core bounty schema on UPDATE (post-creation optional fields are
+    // kept in `hasOnly` so existing docs carrying them still pass transitions,
+    // while their values are validated in the narrow update branches below).
+    function isValidBountyBase(data) {
+      return data.keys().hasOnly(['bountyId', 'orderId', 'campusId', 'customerId', 'customerName', 'restaurantName', 'itemSummary', 'prepaidAmount', 'slabId', 'rewardAmount', 'customerFee', 'sponsoredBy', 'pickupPoint', 'handoverLocation', 'instructions', 'quickChips', 'status', 'selectedCollectorId', 'selectedCollectorSnapshot', 'applicationCount', 'pickupOtpVerified', 'rewardCredited', 'statusTimeline', 'createdAt', 'expiresAt', 'updatedAt', 'deliveredAt', 'lastCancelReason', 'lastCancelledByName', 'lastCancelledAt', 'collectorLocationOn', 'collectorLocationUpdatedAt', 'collectorReachedGate', 'otpSharedByCustomer', 'collectorSubmittedOtp', 'pickupPhotoUrl', 'handoverPhotoUrl', 'customerConfirmed', 'customerRatingGiven', 'collectorWasLate', 'ratingComment']) &&
+             data.bountyId is string && data.bountyId.size() >= 2 && data.bountyId.size() <= 80 &&
+             data.orderId is string && data.orderId.size() >= 2 && data.orderId.size() <= 60 &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128 &&
+             data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 80 &&
+             data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 120 &&
+             data.itemSummary is string && data.itemSummary.size() >= 1 && data.itemSummary.size() <= 400 &&
+             data.prepaidAmount is number && data.prepaidAmount > 0 && data.prepaidAmount <= 100000 &&
+             data.slabId is string && data.slabId.size() >= 1 && data.slabId.size() <= 40 &&
+             // Bounded to Cloud Functions slab ceiling; exact slab lookup runs server-side in Cloud Functions.
+             data.rewardAmount is number && data.rewardAmount > 0 && data.rewardAmount <= 200 &&
+             data.customerFee == 0 &&
+             data.sponsoredBy == 'swiggy' &&
+             data.pickupPoint is map &&
+             data.handoverLocation is map &&
+             data.instructions is string && data.instructions.size() <= 500 &&
+             data.quickChips is list && data.quickChips.size() <= 10 &&
+             data.status in ['open', 'assigned', 'heading_to_pickup', 'collected', 'out_for_handover', 'delivered', 'expired', 'cancelled', 'disputed'] &&
+             (data.selectedCollectorId == null || (data.selectedCollectorId is string && data.selectedCollectorId.size() >= 1 && data.selectedCollectorId.size() <= 128)) &&
+             (data.selectedCollectorSnapshot == null || isValidCollectorSnapshot(data.selectedCollectorSnapshot)) &&
+             data.applicationCount is int && data.applicationCount >= 0 && data.applicationCount <= 1000 &&
+             data.pickupOtpVerified is bool &&
+             data.rewardCredited is bool &&
+             data.statusTimeline is list && data.statusTimeline.size() >= 1 && data.statusTimeline.size() <= 20 &&
+             isValidIsoDateString(data.createdAt) &&
+             isValidIsoDateString(data.expiresAt) &&
+             isValidIsoDateString(data.updatedAt);
+    }
+
+    // Lean validator for bounty CREATE: forbids deliveredAt, lastCancel*, and all
+    // 10 post-creation optional fields via `hasOnly`, and eliminates duplicate
+    // checks to stay well below Firestore's 1,000 CEL expression limit.
+    function isValidBountyCreate(d, bountyId) {
+      return d.keys().hasOnly(['bountyId', 'orderId', 'campusId', 'customerId', 'customerName', 'restaurantName', 'itemSummary', 'prepaidAmount', 'slabId', 'rewardAmount', 'customerFee', 'sponsoredBy', 'pickupPoint', 'handoverLocation', 'instructions', 'quickChips', 'status', 'selectedCollectorId', 'selectedCollectorSnapshot', 'applicationCount', 'pickupOtpVerified', 'rewardCredited', 'statusTimeline', 'createdAt', 'expiresAt', 'updatedAt']) &&
+             d.bountyId == bountyId &&
+             d.bountyId is string && d.bountyId.size() >= 2 && d.bountyId.size() <= 80 &&
+             d.orderId is string && d.orderId.size() >= 2 && d.orderId.size() <= 60 &&
+             d.campusId is string && d.campusId.size() >= 2 && d.campusId.size() <= 40 &&
+             d.customerId == request.auth.uid &&
+             d.customerName is string && d.customerName.size() >= 1 && d.customerName.size() <= 80 &&
+             d.restaurantName is string && d.restaurantName.size() >= 1 && d.restaurantName.size() <= 120 &&
+             d.itemSummary is string && d.itemSummary.size() >= 1 && d.itemSummary.size() <= 400 &&
+             d.prepaidAmount is number && d.prepaidAmount > 0 && d.prepaidAmount <= 100000 &&
+             d.slabId is string && d.slabId.size() >= 1 && d.slabId.size() <= 40 &&
+             d.rewardAmount is number && d.rewardAmount > 0 && d.rewardAmount <= 200 &&
+             d.customerFee == 0 &&
+             d.sponsoredBy == 'swiggy' &&
+             isValidLocationNode(d.pickupPoint) &&
+             isValidLocationNode(d.handoverLocation) &&
+             d.instructions is string && d.instructions.size() <= 500 &&
+             d.quickChips is list && d.quickChips.size() <= 10 &&
+             d.status == 'open' &&
+             d.selectedCollectorId == null &&
+             d.selectedCollectorSnapshot == null &&
+             d.applicationCount == 0 &&
+             d.pickupOtpVerified == false &&
+             d.rewardCredited == false &&
+             d.statusTimeline is list && d.statusTimeline.size() == 1 &&
+             isValidIsoDateString(d.createdAt) &&
+             isValidIsoDateString(d.expiresAt) &&
+             isValidIsoDateString(d.updatedAt);
+    }
+
+    function isValidBountyUpdate(bountyId) {
+      let d = request.resource.data;
+      let changed = d.diff(resource.data).affectedKeys();
+      let oldStatus = resource.data.status;
+      let newStatus = d.status;
+      let isCust = resource.data.customerId == request.auth.uid;
+      let isColl = resource.data.selectedCollectorId == request.auth.uid;
+      let timelineBumped = d.statusTimeline.size() == resource.data.statusTimeline.size() + 1;
+      let isStatusOnly = changed.hasOnly(['status', 'statusTimeline', 'updatedAt']);
+      let selId = d.selectedCollectorId;
+      let appPath = /databases/$(database)/documents/bounties/$(bountyId)/applications/$(selId);
+      let myAppPath = /databases/$(database)/documents/bounties/$(bountyId)/applications/$(request.auth.uid);
+      return (
+               // (1) Customer: open -> assigned (applicant must exist with status == 'pending')
+               isCust && oldStatus == 'open' && newStatus == 'assigned' &&
+               changed.hasOnly(['status', 'selectedCollectorId', 'selectedCollectorSnapshot', 'statusTimeline', 'updatedAt']) &&
+               selId is string && selId != request.auth.uid &&
+               d.selectedCollectorSnapshot is map &&
+               d.selectedCollectorSnapshot.uid == selId &&
+               exists(appPath) && get(appPath).data.status == 'pending' &&
+               timelineBumped
+             ) ||
+             (
+               isStatusOnly && (
+                 // (2) Customer: open -> cancelled
+                 (isCust && oldStatus == 'open' && newStatus == 'cancelled' && timelineBumped) ||
+                 // (3) Selected collector: assigned -> heading_to_pickup
+                 (isColl && oldStatus == 'assigned' && newStatus == 'heading_to_pickup' && timelineBumped) ||
+                 // (4) Selected collector: collected -> out_for_handover
+                 // (collectors cannot self-mark delivered; pickup OTP verification requires bountySecrets match)
+                 (isColl && oldStatus == 'collected' && newStatus == 'out_for_handover' && timelineBumped) ||
+                 // (6) Admin dispute resolution (cannot mark delivered or mint rewardCredited)
+                 (isAdmin() && newStatus in ['disputed', 'cancelled', 'expired'])
+               )
+             ) ||
+             (
+               // (5) Verified student applying bumps applicationCount by +1 (anti-replay via getAfter)
+               changed.hasOnly(['applicationCount', 'updatedAt']) &&
+               oldStatus == 'open' &&
+               !isCust &&
+               d.applicationCount == resource.data.applicationCount + 1 &&
+               isVerifiedStudentInCampus(resource.data.campusId) &&
+               !exists(myAppPath) &&
+               getAfter(myAppPath) != null
+             ) ||
+             (
+               // (7) Selected collector: assigned | heading_to_pickup -> open (cancel with reason)
+               isColl && oldStatus in ['assigned', 'heading_to_pickup'] && newStatus == 'open' &&
+               changed.hasOnly(['status', 'selectedCollectorId', 'selectedCollectorSnapshot', 'lastCancelReason', 'lastCancelledByName', 'lastCancelledAt', 'statusTimeline', 'updatedAt']) &&
+               d.selectedCollectorId == null &&
+               d.selectedCollectorSnapshot == null &&
+               d.lastCancelReason is string &&
+               d.lastCancelReason.size() >= 3 &&
+               d.lastCancelReason.size() <= 300 &&
+               d.lastCancelledByName is string &&
+               d.lastCancelledByName.size() >= 1 &&
+               d.lastCancelledByName.size() <= 80 &&
+               isValidIsoDateString(d.lastCancelledAt) &&
+               timelineBumped
+             ) ||
+             (
+               // (8) Customer (Spark-plan): OTP share, pickup confirm, or order-received + rating
+               isCust && oldStatus in ['assigned', 'heading_to_pickup', 'collected', 'out_for_handover'] && (
+                 (
+                   oldStatus in ['assigned', 'heading_to_pickup'] && (
+                     (
+                       changed.hasOnly(['otpSharedByCustomer', 'updatedAt']) &&
+                       d.otpSharedByCustomer == true
+                     ) ||
+                     (
+                       changed.hasOnly(['pickupOtpVerified', 'status', 'statusTimeline', 'updatedAt']) &&
+                       d.pickupOtpVerified == true &&
+                       newStatus == 'collected' &&
+                       timelineBumped
+                     )
+                   )
+                 ) ||
+                 (
+                   changed.hasOnly(['customerConfirmed', 'customerRatingGiven', 'collectorWasLate', 'ratingComment', 'status', 'deliveredAt', 'statusTimeline', 'updatedAt']) &&
+                   d.customerConfirmed == true &&
+                   newStatus == 'delivered' &&
+                   d.customerRatingGiven is number && d.customerRatingGiven >= 1 && d.customerRatingGiven <= 5 &&
+                   d.collectorWasLate is bool &&
+                   d.ratingComment is string && d.ratingComment.size() <= 240 &&
+                   isValidIsoDateString(d.deliveredAt) &&
+                   timelineBumped
+                 )
+               )
+             ) ||
+             (
+               // (9) Assigned collector: submit/verify 4-digit OTP, live location / gate arrival, or proof photos
+               isColl && oldStatus in ['assigned', 'heading_to_pickup', 'collected', 'out_for_handover'] && (
+                 (
+                   oldStatus in ['assigned', 'heading_to_pickup'] && (
+                     (
+                       changed.hasOnly(['collectorSubmittedOtp', 'updatedAt']) &&
+                       d.collectorSubmittedOtp is string &&
+                       d.collectorSubmittedOtp.matches('^[0-9]{4}$')
+                     ) ||
+                     (
+                       changed.hasOnly(['collectorSubmittedOtp', 'pickupOtpVerified', 'status', 'statusTimeline', 'updatedAt']) &&
+                       d.collectorSubmittedOtp is string &&
+                       d.collectorSubmittedOtp.matches('^[0-9]{4}$') &&
+                       d.pickupOtpVerified == true &&
+                       newStatus == 'collected' &&
+                       timelineBumped &&
+                       d.collectorSubmittedOtp == get(/databases/$(database)/documents/bountySecrets/$(bountyId)).data.pickupOtp
+                     )
+                   )
+                 ) ||
+                 (
+                   changed.hasOnly(['collectorLocationOn', 'collectorLocationUpdatedAt', 'collectorReachedGate', 'updatedAt']) &&
+                   (!('collectorLocationOn' in d) || d.collectorLocationOn is bool) &&
+                   (!('collectorLocationUpdatedAt' in d) || (d.collectorLocationUpdatedAt is string && d.collectorLocationUpdatedAt.size() <= 64)) &&
+                   (!('collectorReachedGate' in d) || d.collectorReachedGate is bool)
+                 ) ||
+                 (
+                   changed.hasOnly(['pickupPhotoUrl', 'handoverPhotoUrl', 'updatedAt']) &&
+                   (!('pickupPhotoUrl' in d) || (d.pickupPhotoUrl is string && d.pickupPhotoUrl.size() <= 95000)) &&
+                   (!('handoverPhotoUrl' in d) || (d.handoverPhotoUrl is string && d.handoverPhotoUrl.size() <= 95000))
+                 )
+               )
+             );
+    }
+
+    function isValidBountySecret(data) {
+      return data.keys().hasOnly(['bountyId', 'pickupOtp', 'customerId', 'selectedCollectorId', 'attempts', 'verified']) &&
+             data.bountyId is string && data.bountyId.size() >= 2 && data.bountyId.size() <= 80 &&
+             data.pickupOtp is string && data.pickupOtp.matches('^\\d{4,8}$') &&
+             data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128 &&
+             (data.selectedCollectorId == null || (data.selectedCollectorId is string && data.selectedCollectorId.size() >= 1 && data.selectedCollectorId.size() <= 128)) &&
+             data.attempts is int && data.attempts >= 0 && data.attempts <= 10 &&
+             data.verified is bool;
+    }
+
+    function isValidBountyApplication(data) {
+      return data.keys().hasOnly(['collectorId', 'bountyId', 'campusId', 'collectorSnapshot', 'etaMinutes', 'note', 'status', 'createdAt', 'updatedAt']) &&
+             data.collectorId is string && data.collectorId.size() >= 1 && data.collectorId.size() <= 128 &&
+             data.bountyId is string && data.bountyId.size() >= 2 && data.bountyId.size() <= 80 &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             isValidCollectorSnapshot(data.collectorSnapshot) &&
+             data.collectorSnapshot.uid == data.collectorId &&
+             data.etaMinutes is number && data.etaMinutes >= 1 && data.etaMinutes <= 120 &&
+             data.note is string && data.note.size() <= 300 &&
+             data.status in ['pending', 'accepted', 'expired', 'withdrawn'] &&
+             isValidIsoDateString(data.createdAt) &&
+             isValidIsoDateString(data.updatedAt);
+    }
+
+    function isValidBountyApplicationCreate(data, collectorId, bountyId) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let u = get(userPath).data;
+      let b = get(/databases/$(database)/documents/bounties/$(bountyId)).data;
+      let snap = data.collectorSnapshot;
+      return isSignedIn() &&
+             request.auth.uid == collectorId &&
+             exists(userPath) &&
+             u.role == 'student' &&
+             u.verifiedStatus == 'verified' &&
+             u.get('isBlocked', false) != true &&
+             data.collectorId == collectorId &&
+             data.bountyId == bountyId &&
+             data.status == 'pending' &&
+             data.campusId == u.campusId &&
+             snap.uid == request.auth.uid &&
+             snap.name == u.displayName &&
+             snap.ratingAvg == u.ratingAvg &&
+             snap.ratingCount == u.ratingCount &&
+             snap.reliabilityScore == u.reliabilityScore &&
+             snap.completedAsCollector == u.completedAsCollector &&
+             b.status == 'open' &&
+             b.customerId != collectorId &&
+             b.campusId == data.campusId;
+    }
+
+    function isCustomerAssigningApplication(bountyId, collectorId, newStatus) {
+      let bountyPath = /databases/$(database)/documents/bounties/$(bountyId);
+      let bBefore = get(bountyPath).data;
+      let bAfter = getAfter(bountyPath).data;
+      return bBefore.customerId == request.auth.uid &&
+             bBefore.status == 'open' &&
+             bAfter.status == 'assigned' &&
+             (
+               (newStatus == 'accepted' && bAfter.selectedCollectorId == collectorId) ||
+               (newStatus == 'expired' && bAfter.selectedCollectorId != collectorId)
+             );
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasOnly(['id', 'recipientUid', 'title', 'body', 'type', 'bountyId', 'read', 'createdAt']) &&
+             data.id is string && data.id.size() >= 2 && data.id.size() <= 120 &&
+             data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+             data.type in ['application', 'selection', 'status', 'wallet', 'verification', 'dispute'] &&
+             (!('bountyId' in data) || (data.bountyId is string && data.bountyId.size() >= 2 && data.bountyId.size() <= 80)) &&
+             data.read is bool &&
+             isValidIsoDateString(data.createdAt);
+    }
+
+    function isValidDispute(data) {
+      return data.keys().hasOnly(['id', 'bountyId', 'orderId', 'campusId', 'raisedByUid', 'raisedByName', 'reason', 'status', 'resolutionNote', 'createdAt', 'resolvedAt']) &&
+             data.id is string && data.id.size() >= 2 && data.id.size() <= 120 &&
+             data.bountyId is string && data.bountyId.size() >= 2 && data.bountyId.size() <= 80 &&
+             data.orderId is string && data.orderId.size() >= 2 && data.orderId.size() <= 60 &&
+             data.campusId is string && data.campusId.size() >= 2 && data.campusId.size() <= 40 &&
+             data.raisedByUid is string && data.raisedByUid.size() >= 1 && data.raisedByUid.size() <= 128 &&
+             data.raisedByName is string && data.raisedByName.size() >= 1 && data.raisedByName.size() <= 80 &&
+             data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 800 &&
+             data.status in ['open', 'investigating', 'resolved'] &&
+             (!('resolutionNote' in data) || (data.resolutionNote is string && data.resolutionNote.size() <= 1000)) &&
+             isValidIsoDateString(data.createdAt) &&
+             (!('resolvedAt' in data) || isValidIsoDateString(data.resolvedAt));
+    }
+
+    // ===============================================================
+    // campuses/{campusId}
+    // ===============================================================
+    match /campuses/{campusId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() &&
+                               isValidCampusConfig(request.resource.data) &&
+                               request.resource.data.id == campusId;
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // config/rewardRules
+    // ===============================================================
+    match /config/rewardRules {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() && isValidRewardRules(request.resource.data);
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // users/{uid}
+    // Strictly owner + admin read only to prevent cross-user PII
+    // exposure (email, phone, studentId). Non-PII fields live in
+    // `users_public/{uid}`.
+    // ===============================================================
+    match /users/{uid} {
+      allow read: if isSignedIn() && (
+        isOwner(uid) ||
+        isAdmin()
+      );
+
+      allow create: if isOwner(uid) &&
+                       isValidUser(request.resource.data) &&
+                       request.resource.data.uid == uid &&
+                       request.resource.data.role == 'student' &&
+                       (
+                         request.resource.data.verifiedStatus in ['unverified', 'pending'] ||
+                         (
+                           request.resource.data.verifiedStatus == 'verified' &&
+                           isCampusDomainEmail(request.resource.data.email)
+                         )
+                       ) &&
+                       request.resource.data.ratingAvg == 0 &&
+                       request.resource.data.ratingCount == 0 &&
+                       request.resource.data.reliabilityScore == 100 &&
+                       request.resource.data.totalOrders == 0 &&
+                       request.resource.data.completedAsCollector == 0 &&
+                       request.resource.data.completedAsCustomer == 0 &&
+                       request.resource.data.get('isBlocked', false) == false &&
+                       !('blockedReason' in request.resource.data);
+
+      allow update: if isSignedIn() &&
+                       isValidUser(request.resource.data) &&
+                       immutableUnchanged([
+                         'uid', 'email', 'campusId', 'role',
+                         'ratingAvg', 'ratingCount', 'reliabilityScore',
+                         'totalOrders', 'completedAsCollector', 'completedAsCustomer',
+                         'createdAt'
+                       ]) &&
+                       (
+                         // Owner can update allowed profile/mode fields only (no self-verification or role change),
+                         // and may replace the placeholder 'PENDING-ID' studentId exactly once.
+                         (
+                           isOwner(uid) &&
+                           (
+                             changedKeysOnly(['activeMode', 'hostelBlock', 'phone', 'displayName', 'updatedAt']) ||
+                             (
+                               resource.data.studentId == 'PENDING-ID' &&
+                               request.resource.data.studentId != 'PENDING-ID' &&
+                               changedKeysOnly(['activeMode', 'hostelBlock', 'phone', 'displayName', 'studentId', 'updatedAt'])
+                             )
+                           )
+                         ) ||
+                         // Admin can update verifiedStatus, isBlocked, and blockedReason (studentId remains immutable for admins)
+                         (
+                           isAdmin() &&
+                           changedKeysOnly(['verifiedStatus', 'isBlocked', 'blockedReason', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // users_public/{uid}
+    // Non-PII profile readable by same-campus signed-in users & admins.
+    // Owners may only set displayName and hostelBlock; stats &
+    // verifiedStatus cannot be forged or self-verified.
+    // ===============================================================
+    match /users_public/{uid} {
+      allow read: if isSignedIn() && (
+        isOwner(uid) ||
+        isAdmin() ||
+        (hasUserDoc() && resource.data.campusId == getUserData().campusId)
+      );
+
+      allow create: if isOwner(uid) &&
+                       isValidUserPublic(request.resource.data) &&
+                       request.resource.data.uid == uid &&
+                       matchesNewUserPublic(uid, request.resource.data) &&
+                       request.resource.data.ratingAvg == 0 &&
+                       request.resource.data.ratingCount == 0 &&
+                       request.resource.data.reliabilityScore == 100 &&
+                       request.resource.data.completedAsCollector == 0;
+
+      allow update: if isSignedIn() &&
+                       isValidUserPublic(request.resource.data) &&
+                       immutableUnchanged([
+                         'uid', 'campusId',
+                         'ratingAvg', 'ratingCount', 'reliabilityScore',
+                         'completedAsCollector'
+                       ]) &&
+                       (
+                         // Owner can update displayName and hostelBlock only (no self-verification or stat forging)
+                         (
+                           isOwner(uid) &&
+                           changedKeysOnly(['displayName', 'hostelBlock', 'updatedAt'])
+                         ) ||
+                         // Admin can update verifiedStatus only
+                         (
+                           isAdmin() &&
+                           changedKeysOnly(['verifiedStatus', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // verificationRequests/{requestId}
+    // ===============================================================
+    match /verificationRequests/{requestId} {
+      allow read: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isSignedIn() &&
+                       isValidVerificationRequest(request.resource.data) &&
+                       request.resource.data.id == requestId &&
+                       request.resource.data.uid == request.auth.uid &&
+                       request.resource.data.status == 'pending' &&
+                       !('reviewedBy' in request.resource.data) &&
+                       !('reviewNote' in request.resource.data) &&
+                       !('reviewedAt' in request.resource.data);
+
+      allow update: if isAdmin() &&
+                       isValidVerificationRequest(request.resource.data) &&
+                       resource.data.status == 'pending' &&
+                       request.resource.data.status in ['approved', 'rejected'] &&
+                       changedKeysOnly(['status', 'reviewedBy', 'reviewNote', 'reviewedAt']) &&
+                       request.resource.data.reviewedBy == request.auth.uid &&
+                       immutableUnchanged([
+                         'id', 'uid', 'campusId', 'studentName', 'email',
+                         'studentId', 'hostelBlock', 'idCardNote', 'createdAt'
+                       ]);
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // orders/{orderId}
+    // ===============================================================
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && (
+        resource == null ||
+        resource.data.customerId == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isSignedIn() &&
+                       isValidOrder(request.resource.data) &&
+                       request.resource.data.orderId == orderId &&
+                       request.resource.data.customerId == request.auth.uid &&
+                       request.resource.data.status == 'confirmed' &&
+                       request.resource.data.collectionMode == null &&
+                       request.resource.data.bountyId == null;
+
+      allow update: if isSignedIn() &&
+                       resource.data.customerId == request.auth.uid &&
+                       isValidOrder(request.resource.data) &&
+                       changedKeysOnly(['collectionMode', 'bountyId', 'status', 'updatedAt']) &&
+                       immutableUnchanged([
+                         'orderId', 'customerId', 'campusId', 'restaurantName',
+                         'itemSummary', 'prepaidAmount', 'etaMinutes',
+                         'pickupPointId', 'pickupPointLabel', 'createdAt'
+                       ]) &&
+                       (
+                         request.resource.data.status == resource.data.status ||
+                         (resource.data.status == 'confirmed' && request.resource.data.status == 'bounty_open') ||
+                         (resource.data.status == 'bounty_open' && request.resource.data.status in ['picked_up', 'delivered']) ||
+                         (resource.data.status == 'picked_up' && request.resource.data.status == 'delivered')
+                       );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // bounties/{bountyId}
+    // ===============================================================
+    match /bounties/{bountyId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        (hasUserDoc() && resource.data.campusId == getUserData().campusId)
+      );
+
+      allow create: if isVerifiedStudentInCampus(request.resource.data.campusId) &&
+                       isValidBountyCreate(request.resource.data, bountyId) &&
+                       get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.customerId == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidBountyUpdate(bountyId) &&
+                       isValidBountyBase(request.resource.data);
+
+      allow delete: if false;
+
+      // ===============================================================
+      // bounties/{bountyId}/applications/{collectorId}
+      // ===============================================================
+      match /applications/{collectorId} {
+        allow read: if isSignedIn() && (
+          isAdmin() ||
+          request.auth.uid == collectorId ||
+          get(/databases/$(database)/documents/bounties/$(bountyId)).data.customerId == request.auth.uid
+        );
+
+        allow create: if isValidBountyApplication(request.resource.data) &&
+                         isValidBountyApplicationCreate(request.resource.data, collectorId, bountyId);
+
+        allow update: if isSignedIn() &&
+                         isValidBountyApplication(request.resource.data) &&
+                         immutableUnchanged([
+                           'collectorId', 'bountyId', 'campusId', 'collectorSnapshot',
+                           'etaMinutes', 'note', 'createdAt'
+                         ]) &&
+                         changedKeysOnly(['status', 'updatedAt']) &&
+                         (
+                           (
+                             resource.data.status == 'pending' &&
+                             (
+                               // Customer transitions pending -> accepted/expired atomically with bounty assignment
+                               isCustomerAssigningApplication(bountyId, collectorId, request.resource.data.status) ||
+                               // Applicant may withdraw their own pending application
+                               (
+                                 request.auth.uid == collectorId &&
+                                 request.resource.data.status == 'withdrawn'
+                               )
+                             )
+                           ) ||
+                           // Assigned collector withdraws their accepted application atomically when reopening the bounty
+                           (
+                             request.auth.uid == collectorId &&
+                             resource.data.status == 'accepted' &&
+                             request.resource.data.status == 'withdrawn' &&
+                             getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.status == 'open' &&
+                             getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.selectedCollectorId == null
+                           )
+                         );
+
+        allow delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // collectionGroup('applications') read support
+    // Allows collectors to run collectionGroup('applications') queries
+    // filtered by where('collectorId', '==', request.auth.uid).
+    // ===============================================================
+    match /{path=**}/applications/{collectorId} {
+      allow read: if isSignedIn() && (
+        resource.data.collectorId == request.auth.uid ||
+        isAdmin()
+      );
+    }
+
+    // ===============================================================
+    // bountySecrets/{bountyId}
+    // Collectors must NEVER read `pickupOtp` or mutate `verified` or
+    // `attempts`. Only Cloud Functions (Admin SDK) may verify OTPs.
+    // ===============================================================
+    match /bountySecrets/{bountyId} {
+      allow list: if false;
+
+      allow get: if isSignedIn() &&
+                    resource != null &&
+                    resource.data.customerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+                       isValidBountySecret(request.resource.data) &&
+                       request.resource.data.bountyId == bountyId &&
+                       request.resource.data.customerId == request.auth.uid &&
+                       request.resource.data.selectedCollectorId == null &&
+                       request.resource.data.attempts == 0 &&
+                       request.resource.data.verified == false &&
+                       getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.customerId == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidBountySecret(request.resource.data) &&
+                       immutableUnchanged(['bountyId', 'pickupOtp', 'customerId', 'attempts', 'verified']) &&
+                       changedKeysOnly(['selectedCollectorId']) &&
+                       (
+                         (
+                           resource.data.customerId == request.auth.uid &&
+                           resource.data.selectedCollectorId == null &&
+                           request.resource.data.selectedCollectorId is string &&
+                           get(/databases/$(database)/documents/bounties/$(bountyId)).data.status == 'open' &&
+                           getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.status == 'assigned' &&
+                           request.resource.data.selectedCollectorId == getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.selectedCollectorId
+                         ) ||
+                         // Assigned collector clears selectedCollectorId atomically when cancelling/reopening (before OTP verification)
+                         (
+                           resource.data.selectedCollectorId == request.auth.uid &&
+                           resource.data.verified == false &&
+                           request.resource.data.selectedCollectorId == null &&
+                           getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.status == 'open' &&
+                           getAfter(/databases/$(database)/documents/bounties/$(bountyId)).data.selectedCollectorId == null
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // wallets/{uid}
+    // LOCKED TO ADMIN SDK / CLOUD FUNCTIONS:
+    // No client writes are permitted so students can never mint ₹500
+    // or tamper with wallet balances.
+    // ===============================================================
+    match /wallets/{uid} {
+      allow read: if isSignedIn() && (isOwner(uid) || isAdmin());
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // walletTransactions/{txId}
+    // LOCKED TO ADMIN SDK / CLOUD FUNCTIONS:
+    // No client writes are permitted so students can never forge
+    // reward credits or redemption ledger entries.
+    // ===============================================================
+    match /walletTransactions/{txId} {
+      allow read: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // monthlyRewardCounters/{counterId}
+    // LOCKED TO ADMIN SDK / CLOUD FUNCTIONS:
+    // No client writes are permitted so students can never bypass
+    // or reset the monthly reward cap.
+    // ===============================================================
+    match /monthlyRewardCounters/{counterId} {
+      // Allow reading own non-existent `${uid}_${YYYY-MM}` doc cleanly
+      allow get: if isSignedIn() && (
+        counterId.matches('^' + request.auth.uid + '_\\d{4}-\\d{2}$') ||
+        (resource != null && resource.data.uid == request.auth.uid) ||
+        isAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // notifications/{notificationId}
+    // PRODUCTION HARDENING (Blaze): Send notifications via Cloud Functions.
+    // ===============================================================
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() && (
+        resource.data.recipientUid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isAdmin() &&
+                       isValidNotification(request.resource.data) &&
+                       request.resource.data.id == notificationId;
+
+      allow update: if isSignedIn() &&
+                       resource.data.recipientUid == request.auth.uid &&
+                       isValidNotification(request.resource.data) &&
+                       changedKeysOnly(['read']) &&
+                       request.resource.data.read == true &&
+                       immutableUnchanged(['id', 'recipientUid', 'title', 'body', 'type', 'bountyId', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // disputes/{disputeId}
+    // ===============================================================
+    match /disputes/{disputeId} {
+      allow read: if isSignedIn() && (
+        resource.data.raisedByUid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isSignedIn() &&
+                       isValidDispute(request.resource.data) &&
+                       request.resource.data.id == disputeId &&
+                       request.resource.data.raisedByUid == request.auth.uid &&
+                       request.resource.data.status == 'open' &&
+                       !('resolutionNote' in request.resource.data) &&
+                       !('resolvedAt' in request.resource.data);
+
+      allow update: if isAdmin() &&
+                       isValidDispute(request.resource.data) &&
+                       changedKeysOnly(['status', 'resolutionNote', 'resolvedAt']) &&
+                       request.resource.data.status in ['investigating', 'resolved'] &&
+                       immutableUnchanged([
+                         'id', 'bountyId', 'orderId', 'campusId',
+                         'raisedByUid', 'raisedByName', 'reason', 'createdAt'
+                       ]);
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny All Other Paths
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

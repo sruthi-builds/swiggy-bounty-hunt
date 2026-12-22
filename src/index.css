@@ -1,0 +1,89 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --swiggy-orange: #fc8019;
+    --swiggy-orange-hover: #e57010;
+    --swiggy-soft: #fff4ea;
+    --swiggy-border: #ffd8b5;
+    --canvas-bg: #f6f7f9;
+    --surface: #ffffff;
+    --border-subtle: #e5e7eb;
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+  }
+
+  html {
+    font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--canvas-bg);
+    color: var(--text-primary);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--canvas-bg);
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-white border border-slate-200/80 rounded-2xl shadow-card;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-[#FC8019] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#E57010] focus:outline-none focus:ring-2 focus:ring-[#FC8019]/40 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-slate-300 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-soft {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-[#FFD8B5] bg-[#FFF4EA] px-4 py-2.5 text-sm font-semibold text-[#C2410C] transition-colors hover:bg-[#FFE8D2] focus:outline-none focus:ring-2 focus:ring-[#FC8019]/30 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .input-field {
+    @apply w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-[#FC8019] focus:outline-none focus:ring-2 focus:ring-[#FC8019]/20;
+  }
+}
+
+/* Custom range slider for Cart Redemption Calculator */
+input[type='range'].swiggy-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 8px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  outline: none;
+}
+
+input[type='range'].swiggy-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #fc8019;
+  border: 3px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(252, 128, 25, 0.45);
+  cursor: pointer;
+}
+
+input[type='range'].swiggy-slider::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #fc8019;
+  border: 3px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(252, 128, 25, 0.45);
+  cursor: pointer;
+}
+
+/* Native dialog backdrop polish */
+dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(2px);
+}
