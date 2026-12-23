@@ -68,15 +68,18 @@ const SNU_NOIDA = {
 };
 
 const REWARD_RULES = {
+  fixedRewardAmount: 25,
   slabs: [
-    { id: 'slab-1', minOrder: 0, maxOrder: 299, rewardAmount: 15, label: '₹15 Cashback' },
-    { id: 'slab-2', minOrder: 300, maxOrder: 499, rewardAmount: 25, label: '₹25 Cashback' },
-    { id: 'slab-3', minOrder: 500, maxOrder: 999, rewardAmount: 40, label: '₹40 Cashback' },
-    { id: 'slab-4', minOrder: 1000, maxOrder: 99999, rewardAmount: 60, label: '₹60 Cashback' },
+    { id: 'slab-1', minOrder: 0, maxOrder: 249, rewardAmount: 15, label: '₹15 Cashback' },
+    { id: 'slab-2', minOrder: 250, maxOrder: 499, rewardAmount: 25, label: '₹25 Cashback' },
+    { id: 'slab-3', minOrder: 500, maxOrder: 899, rewardAmount: 40, label: '₹40 Cashback' },
+    { id: 'slab-4', minOrder: 900, maxOrder: 1499, rewardAmount: 55, label: '₹55 Cashback' },
+    { id: 'slab-5', minOrder: 1500, maxOrder: 99999, rewardAmount: 75, label: '₹75 Cashback' },
   ],
   maxRedemptionPercent: 20,
   expiryDays: 30,
   monthlyRewardCap: 10,
+  cutoffMinutesBeforeArrival: 5,
   nonTransferable: true,
   noCashWithdrawal: true,
   updatedAt: now,
